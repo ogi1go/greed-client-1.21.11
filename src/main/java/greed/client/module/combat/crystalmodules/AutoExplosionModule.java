@@ -25,15 +25,7 @@ import net.minecraft.util.hit.BlockHitResult;
 import net.minecraft.util.math.BlockPos;
 import net.minecraft.util.math.Box;
 
-/**
- * Автоматически подрывает поставленный кристалл эндера или якорь возрождения.
- *
- * <p>Все взаимодействия отправляются через {@link BlockPlacement}: он держит один
- * пакет-действие на тик, меняет слот «тихо» (UpdateSelectedSlot -> interact -> swing ->
- * restore) и синхронизирует кэш {@code lastSelectedSlot}. Это убирает жалобы Grim вида
- * {@code Post held item change} / {@code PacketOrderO}. Дополнительно модуль ждёт отпускания
- * ПКМ, чтобы удар не попадал в тик ванильного right-click ({@code PacketOrderE ... rightClicking=true}).
- */
+
 @ModuleInfo(
         name = "AutoExplosion",
         description = "Автоматически подрывает поставленный кристалл эндера или якорь возрождения.",
@@ -94,6 +86,11 @@ public final class AutoExplosionModule extends CrystalModule {
             return;
         }
 
+        if (anchorTarget != null && !anchorEnabled()) {
+            anchorTarget = null;
+            anchorStage = STAGE_IDLE;
+            anchorWait = targetAttempts = 0;
+        }
         boolean pressed = mc.options.useKey.isPressed();
         boolean justPressed = pressed && !this.useKeyWasPressed;
         this.useKeyWasPressed = pressed;
@@ -105,9 +102,6 @@ public final class AutoExplosionModule extends CrystalModule {
             this.detectClick();
         }
 
-        // Grim: не отправляем свои действия в тик, когда клиент сам держит right-click.
-        // Ждём отпускания кнопки — тогда upstream уже отправил RELEASE_USE_ITEM и
-        // предсказание rightClicking=false.
         if (pressed) {
             return;
         }
@@ -191,7 +185,6 @@ public final class AutoExplosionModule extends CrystalModule {
                     this.targetAttempts = 0;
                 }
             } else if (!held.isOf(Items.END_CRYSTAL) && this.anyItemClick.isChecked()) {
-                // Если кристалл в руке — установку делает ванильный клик, не дублируем пакет.
                 this.placeTarget = pos;
                 this.targetAttempts = 0;
             }
@@ -200,7 +193,6 @@ public final class AutoExplosionModule extends CrystalModule {
                 && this.anyItemClick.isChecked()
                 && !held.isOf(Items.GLOWSTONE)
                 && !held.isOf(Items.RESPAWN_ANCHOR)) {
-            // Светокамень/якорь в руке обрабатывает ванильный right-click.
             this.anchorTarget = pos;
             this.anchorStage = STAGE_IDLE;
             this.targetAttempts = 0;
@@ -217,7 +209,6 @@ public final class AutoExplosionModule extends CrystalModule {
             return true;
         }
 
-        // Сначала доводим серверный поворот до кристалла, потом бьём.
         if (!this.prepareEntityInteraction(crystal, mc.player.getEntityInteractionRange(), true)) {
             return false;
         }
@@ -348,7 +339,8 @@ public final class AutoExplosionModule extends CrystalModule {
     }
 
     private boolean anchorEnabled() {
-        return this.anchor.isChecked() && this.triggers.isSelected(TRIGGER_ANCHORS);
+        return !AnchorAura.getInstance().isEnabled()
+                && this.anchor.isChecked() && this.triggers.isSelected(TRIGGER_ANCHORS);
     }
 
     private void resetTargets() {

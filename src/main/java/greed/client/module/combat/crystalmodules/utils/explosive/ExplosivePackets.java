@@ -23,16 +23,9 @@ import net.minecraft.world.RaycastContext;
 
 /** One confirmed-stage interaction; rotation is carried by normal movement packets. */
 public final class ExplosivePackets {
-    public record Command(Hand hand, int slot, BlockHitResult hit, BlockPos creates, Entity attack, boolean hidden, Vec3d aim, boolean expectClear) {
+    public record Command(Hand hand, int slot, BlockHitResult hit, BlockPos creates, Entity attack, boolean hidden, Vec3d aim) {
         public Command(Hand hand,int slot,BlockHitResult hit,BlockPos creates,Entity attack,boolean hidden) {
-            this(hand,slot,hit,creates,attack,hidden,null,false);
-        }
-        public Command(Hand hand,int slot,BlockHitResult hit,BlockPos creates,Entity attack,boolean hidden,Vec3d aim) {
-            this(hand,slot,hit,creates,attack,hidden,aim,false);
-        }
-        /** The cleared block is still solid on this client; the server sees it as air. */
-        public Command clearing() {
-            return new Command(hand,slot,hit,creates,attack,hidden,aim,true);
+            this(hand,slot,hit,creates,attack,hidden,null);
         }
     }
     private Object player, world;
@@ -51,7 +44,7 @@ public final class ExplosivePackets {
         return inventory.available(slot,stack.getCount(),MinecraftClient.getInstance().player.age);
     }
     public boolean isBusy() { return busy; }
-    public boolean execute(List<Command> commands) {
+    public boolean execute(List<Command> commands, boolean selectInHotbar) {
         var mc = MinecraftClient.getInstance();
         if (mc.player == null || mc.world == null || mc.interactionManager == null || !mc.isOnThread()
                 || mc.getNetworkHandler() == null || commands.isEmpty() || commands.size() > 1 || busy) return false;
@@ -100,11 +93,10 @@ public final class ExplosivePackets {
             }
             if (command.creates != null) {
                 if (!block.offset(hit.getSide()).equals(command.creates)
-                        || (!command.expectClear && !mc.world.getBlockState(command.creates).isReplaceable())) return false;
+                        || !mc.world.getBlockState(command.creates).isReplaceable()) return false;
                 future.add(command.creates);
             }
         }
-        int original=mc.player.getInventory().getSelectedSlot();
         List<SilentSwitch.Use> uses=new ArrayList<>();
         for (Command command : commands) uses.add(new SilentSwitch.Use(command.slot, () -> {
             if (command.attack != null) {
@@ -118,7 +110,9 @@ public final class ExplosivePackets {
         if (!budget.acquire(mc.player.age,commands.size())) return false;
         busy=true;
         try {
-            SilentSwitch.executeBatch(original, InteractionGate.serverSlot(),uses,
+            // Only anchor detonation temporarily borrows a neutral slot.
+            if (selectInHotbar) mc.player.getInventory().setSelectedSlot(commands.getFirst().slot());
+            SilentSwitch.executeBatch(mc.player.getInventory().getSelectedSlot(), InteractionGate.serverSlot(),uses,
                     slot -> mc.player.networkHandler.sendPacket(new UpdateSelectedSlotC2SPacket(slot)),
                     slot -> ((InteractionManagerSlotAccessor)mc.interactionManager).rich$setLastSelectedSlot(slot));
             var entry=mc.getNetworkHandler().getPlayerListEntry(mc.player.getUuid());

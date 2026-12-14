@@ -1,6 +1,7 @@
 package greed.client.module.combat;
 
 import greed.client.module.combat.attackaura.HvhAuraRotation;
+import greed.client.module.combat.crystalmodules.utils.explosive.ExplosiveCoordinator;
 import greed.client.module.combat.attackaura.OreMineAuraRotation;
 import greed.client.setting.BooleanSetting;
 import greed.mixin.BossBarHudMixin;
@@ -12,6 +13,7 @@ import greed.client.setting.ModeSetting;
 import greed.client.module.Module;
 import greed.client.module.ModuleCategory;
 import greed.client.module.ModuleInfo;
+import greed.client.module.misc.FakePlayerModule;
 import greed.client.event.MovementInputEvent;
 import greed.client.setting.MultiSelectSetting;
 import greed.client.event.PacketEvent;
@@ -123,6 +125,7 @@ public final class AttackAuraModule extends Module {
                this.previousTarget = this.target;
             }
 
+            if (ExplosiveCoordinator.hasAim()) return;
             this.updateAuraRotation();
             if (this.getRotationStrategy() == null || !this.getRotationStrategy().isRotating(this.target, (float)this.getEffectiveRange())) {
                this.performAttack();
@@ -131,6 +134,7 @@ public final class AttackAuraModule extends Module {
       }
    };
    private final EventListener<SubTickEvent> subTickListener = mouseScrollEvent -> {
+      if (ExplosiveCoordinator.hasAim()) return;
       if (this.getRotationStrategy() != null) {
          this.getRotationStrategy().applyRotation(this.target, mouseScrollEvent.getTickProgress());
       }
@@ -283,6 +287,7 @@ public final class AttackAuraModule extends Module {
    }
 
    public void updateLegitAim() {
+      if (ExplosiveCoordinator.hasAim()) return;
       if (this.isEnabled() && this.rotationType.isSelected("Legit") && this.target != null) {
          this.smoothAuraRotation.applySmoothRotation(this.target);
       }
@@ -516,6 +521,10 @@ public final class AttackAuraModule extends Module {
    }
 
    private boolean isBot(PlayerEntity playerEntity) {
+      if (FakePlayerModule.isFakePlayer(playerEntity)) {
+         return false;
+      }
+
       if (mc.getNetworkHandler() == null) {
          return false;
       }

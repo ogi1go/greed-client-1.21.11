@@ -10,6 +10,10 @@ public final class MotionPrediction {
     private record Track(Vec3d position, Vec3d velocity, Vec3d acceleration, int tick, boolean grounded, double gravity) {}
     private final Map<UUID,Track> tracks = new HashMap<>();
     public void clear() { tracks.clear(); }
+    public Vec3d velocity(UUID id) {
+        Track track = tracks.get(id);
+        return track == null ? Vec3d.ZERO : track.velocity;
+    }
     public void observe(UUID id,Vec3d position,int tick) { observe(id,position,tick,false,0); }
     public void observe(UUID id,Vec3d position,int tick,boolean grounded,double gravity) {
         if (!finite(position)) { tracks.remove(id); return; }

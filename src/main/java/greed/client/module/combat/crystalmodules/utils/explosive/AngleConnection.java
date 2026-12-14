@@ -4,6 +4,7 @@ import greed.client.RotationAngles;
 import greed.client.RotationManager;
 import greed.client.RotationSpeed;
 import greed.client.SilentRotation;
+import greed.client.module.combat.crystalmodules.CrystalAura;
 import greed.client.module.combat.crystalmodules.utils.math.TaskPriority;
 import greed.client.util.ServerRotation;
 import net.minecraft.client.MinecraftClient;
@@ -76,7 +77,8 @@ public final class AngleConnection {
         lastRotation = next;
         lastRotationPlan = plan;
         rotationOwner = owner;
-        if (owner instanceof ExplosiveModule module && module.silentAim.isChecked()) {
+        if (owner instanceof ExplosiveModule module && module.silentAim.isChecked()
+                && !(owner instanceof CrystalAura)) {
             if (!silentLast) {
                 // Отключаем прежнюю видимую наводку, чтобы камера сразу стала свободной.
                 RotationManager.getRotationManager().resetRotation();
@@ -88,11 +90,17 @@ public final class AngleConnection {
                 SilentRotation.clear();
                 silentLast = false;
             }
-            RotationManager.getRotationManager()
-                    .setRotation(
-                            new RotationAngles(next.yaw(), next.pitch()),
-                            SPEED,
-                            RotationManager.ReturnMode.Keep);
+            RotationAngles angles = new RotationAngles(next.yaw(), next.pitch());
+            RotationManager manager = RotationManager.getRotationManager();
+            if (owner instanceof CrystalAura crystal && crystal.silentAim.isChecked()) {
+                // ExplosiveAim already limited this step. Keep the camera independent during it.
+                float yawStep = Math.abs(MathHelper.wrapDegrees(next.yaw() - current.yaw()));
+                float pitchStep = Math.abs(next.pitch() - current.pitch());
+                manager.setRotation(angles, new RotationSpeed(yawStep, pitchStep, 23f, 23f),
+                        RotationManager.ReturnMode.SmoothFast);
+            } else {
+                manager.setRotation(angles, SPEED, RotationManager.ReturnMode.Keep);
+            }
         }
     }
 

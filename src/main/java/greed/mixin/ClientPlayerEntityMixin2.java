@@ -81,7 +81,6 @@ public abstract class ClientPlayerEntityMixin2 implements GroundTicksAccess {
         } finally {
             SilentRotation.end();
         }
-        ExplosiveCoordinator.afterMovement();
     }
 
     @Override

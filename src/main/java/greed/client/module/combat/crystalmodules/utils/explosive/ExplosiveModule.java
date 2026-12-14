@@ -40,13 +40,12 @@ public abstract class ExplosiveModule extends Module {
                             "Скорость наведения", "Максимум градусов за тик без разворота камеры")
                     .withRange(5f, 180f)
                     .setValue(120f);
-    public final NumberSetting rotationSmoothness = this.addSetting(
-            
+    public final NumberSetting rotationSmoothness =
             new NumberSetting(
                             "Плавность наведения",
                             "Меньше — быстрее, больше — мягче разгон и торможение")
                     .withRange(0.7f, 3f)
-                    .setValue(1f));
+                    .setValue(1f);
     public final BooleanSetting silentAim =
             new BooleanSetting(
                             "Тихая наводка",
@@ -75,9 +74,9 @@ public abstract class ExplosiveModule extends Module {
                 rotationSpeed,
                 rotationSmoothness,
                 silentAim,
-                walls,
-                clearBlocks,
-                friends);
+                walls);
+        if (this instanceof greed.client.module.combat.crystalmodules.CrystalAura) this.addSetting(clearBlocks);
+        this.addSetting(friends);
         ExplosiveCoordinator.ensureRegistered();
     }
 

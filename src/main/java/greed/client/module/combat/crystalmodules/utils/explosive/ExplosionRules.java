@@ -46,25 +46,34 @@ public final class ExplosionRules {
             double maximum,
             double reserve,
             Object retry) {
+        return check(enemy, self, targetHp, health, minimum, maximum, reserve, retry) == Decision.ALLOW;
+    }
+
+    public enum Decision {
+        ALLOW, INVALID, TOO_LITTLE_DAMAGE, SELF_DAMAGE, SURVIVAL, RESERVE
+    }
+
+    public Decision check(double enemy, double self, double targetHp, double health,
+                          double minimum, double maximum, double reserve, Object retry) {
         if (!Double.isFinite(enemy)
                 || !Double.isFinite(self)
-                || enemy <= 0
-                || self < 0
-                || self > maximum) return false;
+                || self < 0) return Decision.INVALID;
+        if (self > maximum) return Decision.SELF_DAMAGE;
         boolean lethal = enemy >= targetHp && targetHp > 0;
         // A hit that finishes the target does not need to meet the ordinary damage floor.
-        if (!lethal && enemy < minimum) return false;
-        double outstanding =
-                debits.stream().filter(d -> !d.key.equals(retry)).mapToDouble(Debit::value).sum();
+        if (enemy <= 0 || (!lethal && enemy < minimum)) return Decision.TOO_LITTLE_DAMAGE;
+        double outstanding = 0;
+        for (Debit debit : debits)
+            if (!debit.key.equals(retry)) outstanding += debit.value;
         double remaining = health - outstanding - self - .5;
-        if (remaining < 0) return false;
-        if (remaining >= reserve) return true;
+        if (remaining < 0) return Decision.SURVIVAL;
+        if (remaining >= reserve) return Decision.ALLOW;
         // The old reserve check made the aura completely passive at low health, even when the
         // explosion would finish the target. A lethal hit is always worth crossing the reserve
         // while we survive. If we are already inside the reserve, refusing every hit only keeps
         // us passive, so a survivable hit is allowed there too. Maximum self-damage is still
         // enforced above.
-        return lethal || health - outstanding <= reserve;
+        return lethal || health - outstanding <= reserve ? Decision.ALLOW : Decision.RESERVE;
     }
 
     public void spend(Object key, double own, int tick, int ttl) {

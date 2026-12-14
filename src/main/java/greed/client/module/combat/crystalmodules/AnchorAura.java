@@ -3,7 +3,6 @@ package greed.client.module.combat.crystalmodules;
 import greed.client.module.ModuleCategory;
 import greed.client.module.ModuleInfo;
 import greed.client.module.combat.crystalmodules.utils.explosive.ExplosiveModule;
-import greed.client.setting.NumberSetting;
 
 /**
  * Respawn anchor aura settings holder. The shared {@link
@@ -16,12 +15,6 @@ import greed.client.setting.NumberSetting;
         category = ModuleCategory.COMBAT)
 public final class AnchorAura extends ExplosiveModule {
     private static AnchorAura instance;
-
-    public final NumberSetting charges =
-            this.addSetting(
-                    new NumberSetting("Заряды", "Количество светокамня для взрыва")
-                            .withIntegerRange(1, 5)
-                            .setValue(4f));
 
     private AnchorAura() {
         super("AnchorAura", "Автоматическая установка, зарядка и подрыв якорей возрождения.");

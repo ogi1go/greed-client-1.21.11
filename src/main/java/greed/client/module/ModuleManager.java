@@ -180,6 +180,7 @@ public final class ModuleManager {
             registerModule(UnHookModule.getInstance());
             registerModule(PhysicSounds.getINSTANCE());
             registerModule(SpecNotifierModule.getInstance());
+            registerModule(FakePlayerModule.getInstance());
             registerModule(AutoCartModule.getInstance());
         }
     }

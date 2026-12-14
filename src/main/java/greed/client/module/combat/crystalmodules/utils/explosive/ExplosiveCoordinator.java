@@ -1,6 +1,9 @@
 package greed.client.module.combat.crystalmodules.utils.explosive;
 
 import greed.client.RotationAngles;
+import greed.client.GreedClient;
+import greed.client.util.InventoryActionQueue;
+import greed.client.RotationManager;
 import greed.client.event.*;
 import greed.client.event.EventListener;
 import greed.client.module.combat.AttackAuraModule;
@@ -26,6 +29,7 @@ import net.minecraft.item.*;
 import net.minecraft.network.packet.Packet;
 import net.minecraft.network.packet.s2c.play.*;
 import net.minecraft.util.Hand;
+import net.minecraft.text.Text;
 import net.minecraft.util.hit.*;
 import net.minecraft.util.math.*;
 import net.minecraft.util.shape.VoxelShapes;
@@ -45,14 +49,11 @@ public final class ExplosiveCoordinator {
     private final BlockPlacement placement = new BlockPlacement();
     private final ExplosivePackets packets = new ExplosivePackets();
     private Action transmitted;
-    private boolean createdAnchor, waitingCreatedAnchor, predictedAir, optimisticMissed;
-    private int optimisticAirTick = -1;
-    private int replacedCrystalId = -1;
+    private boolean createdAnchor, waitingCreatedAnchor;
     private Object detonationKey;
     private double detonationRisk;
     private final ExplosiveMining mining = new ExplosiveMining();
-    private record ClearanceGoal(ExplosiveModule module, BlockPos base, boolean anchor,
-                                 boolean underTarget, Set<BlockPos> removed) {}
+    private record ClearanceGoal(CrystalAura module, BlockPos base, Set<BlockPos> removed) {}
     private ClearanceGoal clearanceGoal;
     private PlayerEntity clearanceVictim;
     private Action clearanceAction;
@@ -102,7 +103,10 @@ public final class ExplosiveCoordinator {
     private final Map<BlockPos, BlockState> confirmedAnchors = new HashMap<>();
     private final Map<String, Attempt> retries = new HashMap<>();
     private final MotionPrediction motion = new MotionPrediction();
+    private final CrystalHotbar crystalHotbar = new CrystalHotbar();
     private BlockPos crystalFocus, anchorFocus;
+    private UUID crystalVictim;
+    private Step crystalNext;
     private int crystalFocusUntil, anchorFocusUntil;
     private int observedSpawnId = -1;
     private boolean placementGone, anchorSeen, obsidianSeen;
@@ -143,6 +147,29 @@ public final class ExplosiveCoordinator {
     private final Map<ForecastKey, Vec3d> forecasts = new HashMap<>();
     private int sentTick, nextTick, ownedTick = -1, urgentId = -1, lastPlanned = -1;
     private String state = "Idle";
+    private String crystalReason;
+    private int lastReport = -1;
+    private int lastHint = -1;
+    private double rejectedScore;
+    private volatile boolean active;
+    private int idleTicks;
+    private int closerTargetUntil;
+
+    private void hint(String message) {
+        if (!CrystalAura.getInstance().showStatus.getValue() || !CrystalAura.getInstance().isEnabled()) return;
+        int age = mc.player.age;
+        if (lastHint >= 0 && age >= lastHint && age - lastHint < 15) return;
+        lastHint = age;
+        mc.player.sendMessage(Text.literal("CrystalAura · " + message), true);
+    }
+
+    private void reportCrystal(String reason) {
+        if (mc.player == null || !CrystalAura.getInstance().isEnabled()) return;
+        int tick = mc.player.age;
+        if (lastReport >= 0 && tick >= lastReport && tick - lastReport < 60) return;
+        lastReport = tick;
+        GreedClient.logger().info("[CrystalAura] {}", reason);
+    }
 
     public static void ensureRegistered() {
         if (!registered) {
@@ -159,6 +186,12 @@ public final class ExplosiveCoordinator {
         return INSTANCE.mc.player != null && INSTANCE.ownedTick == INSTANCE.mc.player.age;
     }
 
+    public static boolean hasAim() {
+        return INSTANCE.enabled(INSTANCE.rotationOwner)
+                && INSTANCE.mc.player == INSTANCE.localPlayer && INSTANCE.world == INSTANCE.mc.world
+                && (INSTANCE.planned != null || INSTANCE.pending != null);
+    }
+
     public record MiningView(BlockPos position, float progress) {}
     public static MiningView miningView() {
         return INSTANCE.mining.active() ? new MiningView(INSTANCE.mining.block(), INSTANCE.mining.fraction()) : null;
@@ -169,6 +202,7 @@ public final class ExplosiveCoordinator {
     }
 
     public static void cancelPreview() {
+        INSTANCE.restoreCrystalSlot(true);
         INSTANCE.planned = null;
         INSTANCE.stopMining();
         INSTANCE.release();
@@ -205,6 +239,15 @@ public final class ExplosiveCoordinator {
     }
 
     private void reset() {
+        idleTicks = 0;
+        closerTargetUntil = 0;
+        lastHint = -1;
+        crystalVictim = null;
+        crystalNext = null;
+        damageCache.clear();
+        forecasts.clear();
+        crystalHotbar.clear();
+        lastReport = -1;
         stopMining();
         miningBackoff.clear();
         release();
@@ -212,10 +255,8 @@ public final class ExplosiveCoordinator {
         planned = pending = null;
         transmitted = null;
         waitingCreatedAnchor = createdAnchor = false;
-        predictedAir = optimisticMissed = false;
-        optimisticAirTick = -1;
-        replacedCrystalId = -1;
-        budget.clear();
+        if (mc.world != world || mc.player != localPlayer || mc.player == null || lastPlanned > mc.player.age)
+            budget.clear();
         inbox.clear();
         confirmedAnchors.clear();
         anchorGenerations.clear();
@@ -237,7 +278,7 @@ public final class ExplosiveCoordinator {
 
 
     private final EventListener<PacketEvent> swapSlotClickListener = event -> {
-        if (event.isOutgoing() || mc.world == null) return;
+        if (event.isOutgoing() || mc.world == null || !active) return;
         Packet<?> p = event.getPacket();
         if (p instanceof EntitySpawnS2CPacket
                 || p instanceof EntitiesDestroyS2CPacket
@@ -250,17 +291,65 @@ public final class ExplosiveCoordinator {
     };
 
 
+    private boolean protectLoot() {
+        CrystalAura crystal = CrystalAura.getInstance();
+        if (!crystal.disableForLoot(mc)) return false;
+        if (pending != null && pending.module == crystal) abandonPending();
+        crystalFocus = null;
+        urgentId = -1;
+        return true;
+    }
+
+    private final EventListener<MovementInputEvent> crystalMovement = event -> {
+        if (mc.player == null || !(rotationOwner instanceof CrystalAura crystal)
+                || !crystal.isEnabled() || !crystal.silentAim.isChecked()
+                || !RotationManager.getRotationManager().isRotating()) return;
+        AttackAuraModule attack = AttackAuraModule.getInstance();
+        if (attack.isEnabled() && (attack.freeMovementCorrection.isChecked() || attack.getTarget() != null))
+            return;
+        RotationManager.correctMovementStraight(event, RotationAngles.getCameraYaw());
+    };
+
+    private void restoreCrystalSlot(boolean stopped) {
+        if (mc.player == null || mc.player != localPlayer || mc.world != world) {
+            crystalHotbar.clear();
+            return;
+        }
+        var inventory = mc.player.getInventory();
+        int slot = crystalHotbar.restore(inventory.getSelectedSlot(), mc.player.age, stopped);
+        if (slot >= 0) inventory.setSelectedSlot(slot);
+    }
+
+    // Reserve the rotation before AttackAura chooses its own target angle for this tick.
+    @EventPriority(10)
     private final EventListener<PlayerTickEvent> playerTickEventEventListener = event -> {
         if (mc.player == null || mc.world == null) return;
         CrystalAura crystal = CrystalAura.getInstance();
         AnchorAura anchor = AnchorAura.getInstance();
-        if ((!enabled(crystal) && !enabled(anchor)) || paused()) return;
+        if (enabled(crystal)) protectLoot();
+        if (!enabled(crystal) && !enabled(anchor)) {
+            if (active) {
+                restoreCrystalSlot(true);
+                reset();
+                active = false;
+            }
+            return;
+        }
+        active = true;
+        restoreCrystalSlot(!enabled(crystal) || !valid(victim, crystal.targetRange.getValue()));
+        String reason = pauseReason();
+        if (reason != null) {
+            if (enabled(crystal)) reportCrystal("Paused: " + reason);
+            hint("Пауза · " + reason);
+            cancelPreview();
+            return;
+        }
         if (lastPlanned == mc.player.age) return;
         EventBus.getInstance().post(new RotationUpdateEvent());
     };
 
     private final EventListener<RotationUpdateEvent> rotationUpdateEventEventListener = event ->{
-        if (event.isPost()) return;
+        if (event.isPost() || !active) return;
         if (world != mc.world) {
             reset();
             world = mc.world;
@@ -291,30 +380,28 @@ public final class ExplosiveCoordinator {
         drain();
         reconcile();
         retries.entrySet().removeIf(entry -> tick > entry.getValue().blockedUntil + 100);
-        if (tick >= crystalFocusUntil) crystalFocus = null;
-        if (tick >= anchorFocusUntil) anchorFocus = null;
+        if (tick >= crystalFocusUntil || !enabled(CrystalAura.getInstance())) crystalFocus = null;
+        if (tick >= anchorFocusUntil || !enabled(AnchorAura.getInstance())
+                || anchorFocus != null && !world.getBlockState(anchorFocus).isOf(Blocks.RESPAWN_ANCHOR))
+            anchorFocus = null;
         ownedTick = -1;
         planned = null;
         if (pending != null && (!enabled(pending.module)
                 || victim == null || !valid(victim, pending.module.targetRange.getValue())))
             abandonPending();
         if (pending != null) {
-            // Two-tick tempo: scheduling continues two ticks after every sent action instead of
-            // idling the whole ping for an acknowledgement. An observation that arrives earlier
-            // still confirms and clears the slot without any retry; an unconfirmed action simply
-            // becomes a fresh rate-limited candidate, with a backoff after repeated dead cycles.
-            if (tick - sentTick < 2) {
+            // Wait for the world to confirm the stage before retrying it.
+            if (tick - sentTick < timeout()) {
                 state = "Await " + pending.step;
                 if (enabled(pending.module) && !paused()) requestAim(pending);
                 else release();
                 return;
             }
-            boolean expired = tick - sentTick >= timeout();
             String key = pending.retryKey();
             Attempt old = retries.get(key);
             int count = old == null ? 1 : old.count + 1;
             retries.put(key, new Attempt(count,
-                    tick + (count >= 3 ? 40 : expired ? Math.min(4, Math.max(1, pingTicks())) : 1)));
+                    tick + (count >= 3 ? 40 : Math.min(4, Math.max(1, pingTicks())))));
             abandonPending();
             state = "Tempo";
         }
@@ -331,12 +418,59 @@ public final class ExplosiveCoordinator {
                 Math.max(
                         enabled(crystal) ? crystal.targetRange.getValue() : 0,
                         enabled(anchor) ? anchor.targetRange.getValue() : 0);
+        PlayerEntity previousVictim = victim;
         victim = selectTarget(targetRange);
+        if (previousVictim != victim) {
+            idleTicks = 0;
+            anchorFocus = null;
+        }
+        if (victim == null || previousVictim != victim) restoreCrystalSlot(true);
+        if (victim == null || !victim.getUuid().equals(crystalVictim)) crystalFocus = null;
         if (victim == null) {
             state = "No target";
+            hint("Нет цели в радиусе поиска");
+            reportCrystal(state);
             stopMining();
             release();
             return;
+        }
+        boolean roof =
+                !world.getBlockState(victim.getBlockPos().up(2))
+                        .getCollisionShape(world, victim.getBlockPos().up(2))
+                        .isEmpty();
+        List<Action> candidates = new ArrayList<>();
+        boolean anchorReady = enabled(anchor) && valid(victim, anchor.targetRange.getValue());
+        if (anchorReady && anchorFocus != null) {
+            Action next = anchorAction(anchor, anchorFocus, roof);
+            if (next != null && next.step != Step.ANCHOR_PLACE) {
+                if (mining.active()) stopMining();
+                restoreCrystalSlot(true);
+                planned = next;
+                state = "Aim " + next.step;
+                requestAim(next);
+                return;
+            }
+            anchorFocus = null;
+        }
+        rejectedScore = Double.NEGATIVE_INFINITY;
+        crystalReason = "Цель вне радиуса поиска";
+        boolean crystalReady = enabled(crystal) && valid(victim, crystal.targetRange.getValue())
+                && crystalAttackSlot() >= 0;
+        if (crystalReady) {
+            crystalBreaks(crystal, candidates, !roof);
+            candidates.removeIf(this::waitingForRetry);
+            Action urgent = candidates.stream().filter(this::urgentBreak)
+                    .max(Comparator.comparingDouble(Action::priority)).orElse(null);
+            if (urgent != null) {
+                if (mining.active()) stopMining();
+                planned = urgent;
+                state = "Aim moving target";
+                requestAim(urgent);
+                return;
+            }
+        } else if (enabled(crystal) && valid(victim, crystal.targetRange.getValue())) {
+            crystalReason = available(Items.END_CRYSTAL) ? "Слабость или ожидание обновления слота"
+                    : "Нет кристаллов в хотбаре";
         }
         if (mining.active()) {
             BlockHitResult miningHit = clearanceGoal == null ? null
@@ -357,19 +491,24 @@ public final class ExplosiveCoordinator {
             }
         }
         // Plan and rotate during cooldown; normal pre-movement ordering gates interaction dispatch.
-        boolean roof =
-                !world.getBlockState(victim.getBlockPos().up(2))
-                        .getCollisionShape(world, victim.getBlockPos().up(2))
-                        .isEmpty();
-        List<Action> candidates = new ArrayList<>();
-        if (enabled(crystal)) crystals(crystal, candidates, !roof);
-        if (enabled(anchor)) anchors(anchor, candidates, roof);
-        candidates.removeIf(
-                action -> {
-                    Attempt attempt = retries.get(action.retryKey());
-                    return attempt != null && tick < attempt.blockedUntil;
-                });
-        // Fair rotation: both auras keep getting turns instead of one of them starving the other.
+        if (crystalReady) crystalPlacements(crystal, candidates, !roof);
+        if (anchorReady) anchors(anchor, candidates, roof);
+        candidates.removeIf(this::waitingForRetry);
+        Action followUp = candidates.stream().filter(this::crystalFollowUp).findFirst().orElse(null);
+        if (followUp != null) {
+            planned = followUp;
+            state = "Aim " + planned.step;
+            requestAim(planned);
+            return;
+        }
+        if (crystalOpening() && focus != crystal
+                && candidates.stream().anyMatch(a -> a.module == crystal)
+                && candidates.stream().noneMatch(a -> a.module == anchor && a.block.equals(anchorFocus)
+                        && a.step != Step.ANCHOR_PLACE)) {
+            focus = crystal;
+            focusSince = tick;
+        }
+        // Fair rotation when neither aura has a confirmed crystal step to finish.
         if (focus != crystal && focus != anchor) {
             focus = crystal;
             focusSince = tick;
@@ -406,18 +545,17 @@ public final class ExplosiveCoordinator {
         } else {
             best = focusBest;
         }
-        if (best == null) {
-            best = planUnderTarget(anchor, null);
-            if (best == null) best = planClearance(crystal, anchor);
-        } else if (!best.explosive() && best.step != Step.ANCHOR_CHARGE) {
-            Action under = planUnderTarget(anchor, best);
-            if (under != null) best = under;
-        }
+        if (best == null && crystalReady) best = planClearance(crystal);
         if (best == null) {
             state = "No safe action";
+            if (enabled(crystal)) idleTicks = Math.min(5, idleTicks + 1);
+            hint(crystalReason);
+            restoreCrystalSlot(true);
+            reportCrystal(crystalReason);
             release();
             return;
         }
+        if (best.module != crystal || best.step == Step.BLOCK_CLEAR) restoreCrystalSlot(true);
         planned = best;
         ownedTick = tick;
         state = "Aim " + best.step;
@@ -452,6 +590,16 @@ public final class ExplosiveCoordinator {
     }
 
     private void requestAim(Action action) {
+        idleTicks = 0;
+        if (action.module instanceof CrystalAura) {
+            hint(switch (action.step) {
+                case BLOCK_CLEAR -> "Расчистка";
+                case OBSIDIAN_PLACE -> "Установка обсидиана";
+                case CRYSTAL_PLACE -> "Установка кристалла";
+                case CRYSTAL_BREAK -> "Подрыв кристалла";
+                default -> "Наведение";
+            });
+        }
         if (rotationOwner != null && rotationOwner != action.module) {
             // Transfer ownership without discarding the current smoothed angle/velocity.
             Angle current = AngleConnection.INSTANCE.getRotation();
@@ -526,13 +674,7 @@ public final class ExplosiveCoordinator {
     }
 
     public static void beforeMovement() {
-        if (registered && INSTANCE.planned != null && INSTANCE.planned.step == Step.BLOCK_CLEAR)
-            INSTANCE.dispatch(false);
-    }
-
-    public static void afterMovement() {
-        if (registered && INSTANCE.planned != null && INSTANCE.planned.step != Step.BLOCK_CLEAR)
-            INSTANCE.dispatch(true);
+        if (registered && INSTANCE.planned != null) INSTANCE.dispatch();
     }
 
     /** Called only after native packet handlers have applied their authoritative world changes. */
@@ -543,22 +685,22 @@ public final class ExplosiveCoordinator {
                 || self.pending==null || self.packets.isBusy()) return;
         self.drain();
         self.reconcile();
-        if (self.pending!=null) return;
-        self.lastPlanned=-1;
-        EventBus.getInstance().post(new RotationUpdateEvent());
-        if(self.planned!=null && self.planned.step!=Step.BLOCK_CLEAR) self.dispatch(true);
     }
 
-    private void dispatch(boolean afterMovement) {
+    private void dispatch() {
         if (planned == null
                 || mc.player == null
                 || mc.world != world
                 || mc.player != localPlayer
-                || !afterMovement && (AngleConnection.INSTANCE.getLastRotationPlan() != rotationPlan
-                        || !greed.client.util.player.placement.InteractionGate.available())
                 || paused()) return;
+        if (AngleConnection.INSTANCE.getLastRotationPlan() != rotationPlan
+                || !greed.client.util.player.placement.InteractionGate.available()) {
+            reportCrystal("Busy: " + planned.step);
+            return;
+        }
         if (!ExplosiveTempo.ready(mc.player.age, nextTick, pending != null)) return;
         Action a = planned;
+        if (a.module instanceof CrystalAura && protectLoot()) return;
         damageCache.clear();
         forecasts.clear();
         if (a.step == Step.BLOCK_CLEAR) {
@@ -567,13 +709,6 @@ public final class ExplosiveCoordinator {
                     && visible(a.hit.getPos(), a.block)
                     && clearanceValid(clearanceGoal) && clearanceSafe(clearanceGoal)) {
                 mining.work(a.hit);
-
-                if (mining.stopping()) {
-                    if (clearanceGoal.anchor && clearanceGoal.underTarget)
-                        placeAnchorAfterClear(clearanceGoal);
-                    else if (!clearanceGoal.anchor)
-                        placeObsidianAfterClear(clearanceGoal);
-                }
             }
             return;
         }
@@ -587,12 +722,22 @@ public final class ExplosiveCoordinator {
                         a.explosionKey(),
                         a.step == Step.OBSIDIAN_PLACE ? a.block : null,
                         preparation(a),
-                        !(a.step.name().startsWith("ANCHOR") && sheltered(a.block)))) return;
-        if (!validate(a) || !aimed(a)) return;
+                        !(a.step.name().startsWith("ANCHOR") && sheltered(a.block)))) {
+            reportCrystal("Target or damage check changed: " + a.step);
+            return;
+        }
+        if (!validate(a)) {
+            reportCrystal("Position changed: " + a.step);
+            return;
+        }
+        if (!aimed(a)) {
+            reportCrystal("Rotating: " + a.step);
+            return;
+        }
         if (send(a)) markSent(a);
+        else reportCrystal("Interaction rejected locally: " + a.step);
     }
 
-    /** Shared tail of the normal and the optimistic post-mining dispatch paths. */
     private void markSent(Action a) {
         handOverTurn(a.module);
         planned = null;
@@ -608,153 +753,54 @@ public final class ExplosiveCoordinator {
                         && world.getBlockState(a.block).isOf(Blocks.OBSIDIAN);
         sentTick = mc.player.age;
         nextTick = sentTick + ExplosiveTempo.ACTION_INTERVAL;
-        if (a.step == Step.OBSIDIAN_PLACE || a.step == Step.CRYSTAL_PLACE) {
-            crystalFocus = a.block;
-            crystalFocusUntil = sentTick + Math.max(30, timeout() * 2);
+        if (a.step == Step.CRYSTAL_BREAK) {
+            crystalFocus = null;
+            urgentId = -1;
         }
-        if (a.step.name().startsWith("ANCHOR")) {
-            anchorFocus = a.block;
-            anchorFocusUntil = sentTick + Math.max(30, timeout() * 2);
-        }
+        if (a.step == Step.ANCHOR_BREAK) anchorFocus = null;
         if (detonationKey != null)
             budget.spend(detonationKey, detonationRisk, sentTick, Math.max(6, pingTicks() + 3));
         state = "Await " + pending.step;
-    }
-
-    /**
-     * Puts the anchor into the hole together with the final break packet. The block below the
-     * victim is still solid on this client, so the normal support lookup rejects it; the server
-     * processes the break first and then sees an empty position.
-     */
-    private boolean placeAnchorAfterClear(ClearanceGoal goal) {
-        if (goal == null
-                || !goal.anchor
-                || !goal.underTarget
-                || pending != null
-                || !enabled(goal.module)
-                || !underVictim(goal.base)) return false;
-        BlockHitResult hit = optimisticHit(goal.base, goal.module, goal.removed);
-        if (hit == null) return false;
-        Action place =
-                new Action(
-                        Step.ANCHOR_PLACE,
-                        goal.module,
-                        goal.base,
-                        hit,
-                        null,
-                        hit.getPos(),
-                        0,
-                        0,
-                        0,
-                        0);
-        if (!send(place, true)) return false;
-        markSent(place);
-        predictedAir = true;
-        return true;
-    }
-
-    /**
-     * The crystal equivalent of {@link #placeAnchorAfterClear}: fill the just-mined base while the
-     * server is still processing the break. Re-planning after the break acknowledgement is too
-     * late because the victim has already started moving and the normal safety forecast rejects
-     * the base. This also covers the case where the base was already air and the mined block was
-     * the obstruction above it; the base can be filled in the same tick instead of waiting for the
-     * obstruction acknowledgement. The obsidian itself is harmless, so it is sent even if the
-     * follow-up crystal is re-evaluated (and gated) after the block confirmation.
-     */
-    private boolean placeObsidianAfterClear(ClearanceGoal goal) {
-        if (goal == null
-                || goal.anchor
-                || pending != null
-                || !enabled(goal.module)
-                || !(goal.module instanceof CrystalAura crystal)
-                || !crystal.placeObsidian.getValue()
-                || !available(Items.OBSIDIAN)
-                || world.getBlockState(goal.base).isOf(Blocks.OBSIDIAN)
-                || !mining.stopping()) return false;
-        // The base is either the block we just broke (still solid on this client) or it was
-        // already replaceable and the break exposed it. If it is still solid and we broke a
-        // different obstruction, the obsidian would have nowhere to go.
-        if (!goal.base.equals(mining.block())
-                && !world.getBlockState(goal.base).isReplaceable()) return false;
-        BlockHitResult hit = optimisticHit(goal.base, goal.module, goal.removed);
-        if (hit == null) return false;
-        Action place =
-                new Action(
-                        Step.OBSIDIAN_PLACE,
-                        goal.module,
-                        goal.base,
-                        hit,
-                        null,
-                        hit.getPos(),
-                        0,
-                        0,
-                        0,
-                        0);
-        if (!send(place, true)) return false;
-        markSent(place);
-        predictedAir = true;
-        return true;
-    }
-
-    /**
-     * Support lookup for the optimistic post-mining placements. The target block is still solid
-     * on this client, so the normal placement helpers (which require an empty target) cannot be
-     * used; only the support face has to be valid. Hidden faces are allowed because the server
-     * applies the preceding break first.
-     */
-    private BlockHitResult optimisticHit(
-            BlockPos target, ExplosiveModule module, Set<BlockPos> removed) {
-        BlockHitResult hit = null;
-        BlockHitResult below = null;
-        double best = Double.POSITIVE_INFINITY;
-        for (Direction direction : Direction.values()) {
-            BlockPos support = target.offset(direction);
-            if (removed.contains(support)) continue;
-            BlockState state = world.getBlockState(support);
-            if (state.isReplaceable() || state.hasBlockEntity()) continue;
-            BlockHitResult candidate =
-                    placement.faceHit(
-                            support,
-                            direction.getOpposite(),
-                            module.range.getValue(),
-                            true);
-            if (candidate == null) continue;
-            if (direction == Direction.DOWN) below = candidate;
-            double cost = mc.player.getEyePos().squaredDistanceTo(candidate.getPos());
-            if (cost < best) {
-                best = cost;
-                hit = candidate;
-            }
-        }
-        // Clicking the top of the floor directly under the base matches the downward aim and
-        // leaves the least room for a server-side reach/visibility disagreement.
-        return below != null ? below : hit;
+        if (a.module instanceof CrystalAura) reportCrystal(state);
     }
 
     private boolean paused() {
+        return pauseReason() != null;
+    }
+
+    private String pauseReason() {
+        if (mc.player == null || !mc.player.isAlive() || mc.interactionManager == null) return "Нет игрока";
+        if (crystalHotbar.manualOverride(mc.player.age)) return "Ручная смена слота";
         if (AutoTotemModule.getInstance().isTotemActive()
-                || mc.player == null
-                || !mc.player.isAlive()
-                || mc.player.hasVehicle()
-                || mc.getCameraEntity() != mc.player
-                || mc.player.isUsingItem()
-                || mc.player.isSneaking()
-                || mc.currentScreen != null
-                || mc.player.currentScreenHandler != mc.player.playerScreenHandler
-                || !mc.player.currentScreenHandler.getCursorStack().isEmpty()
-                || mc.interactionManager.isBreakingBlock()) return true;
-        return false;
+                && InventoryActionQueue.getInstance().hasPendingActions()) return "Смена тотема";
+        if (mc.player.hasVehicle() || mc.getCameraEntity() != mc.player) return "Камера или транспорт";
+        if (mc.player.isUsingItem()) return "Использование предмета";
+        if (mc.player.isSneaking()) return "Приседание";
+        if (mc.currentScreen != null || mc.player.currentScreenHandler != mc.player.playerScreenHandler
+                || !mc.player.currentScreenHandler.getCursorStack().isEmpty()) return "Открыто меню";
+        if (mc.interactionManager.isBreakingBlock()) return "Добыча блока";
+        return null;
     }
 
     private PlayerEntity selectTarget(double range) {
+        if (valid(victim, range) && (mc.player.age < closerTargetUntil
+                || anchorFocus != null && nearTarget(anchorFocus)
+                || crystalFocus != null && victim.getUuid().equals(crystalVictim))) return victim;
         LivingEntity attackTarget = AttackAuraModule.getInstance().getTarget();
-        if (attackTarget instanceof PlayerEntity player && valid(player, range)) return player;
-        if (valid(victim, range)) return victim;
-        return world.getPlayers().stream()
+        PlayerEntity preferred = attackTarget instanceof PlayerEntity player && valid(player, range)
+                ? player : valid(victim, range) ? victim : null;
+        if (preferred != null && idleTicks < 5) return preferred;
+        PlayerEntity nearest = world.getPlayers().stream()
                 .filter(p -> valid(p, range))
                 .min(Comparator.comparingDouble(mc.player::squaredDistanceTo))
                 .orElse(null);
+        if (preferred == null) return nearest;
+        if (nearest != null && CrystalRules.switchToCloser(idleTicks,
+                mc.player.distanceTo(preferred), mc.player.distanceTo(nearest))) {
+            closerTargetUntil = mc.player.age + 12;
+            return nearest;
+        }
+        return preferred;
     }
 
     private boolean valid(Entity e, double range) {
@@ -777,7 +823,9 @@ public final class ExplosiveCoordinator {
     }
 
     /** Only the chosen placement column and its blast obstruction are cleared, never a whole sphere. */
-    private Action planClearance(CrystalAura crystal, AnchorAura anchor) {
+    private Action planClearance(CrystalAura crystal) {
+        if (!crystal.clearBlocks.getValue()) return null;
+        boolean allowObsidian = crystal.placeObsidian.getValue() && available(Items.OBSIDIAN);
         List<ClearanceGoal> goals = new ArrayList<>();
         BlockPos center = victim.getBlockPos();
         for (int x = -4; x <= 4; x++)
@@ -786,36 +834,20 @@ public final class ExplosiveCoordinator {
                     BlockPos base = center.add(x, y, z);
                     if (base.getSquaredDistance(center) > 16
                             || mc.player.getEyePos().squaredDistanceTo(Vec3d.ofCenter(base)) > 30.25) continue;
-                    if (enabled(crystal) && crystal.clearBlocks.getValue() && available(Items.END_CRYSTAL)) {
-                        BlockState state = world.getBlockState(base);
-                        boolean foundation = state.isOf(Blocks.OBSIDIAN) || state.isOf(Blocks.BEDROCK);
-                        if ((foundation || crystal.placeObsidian.getValue() && available(Items.OBSIDIAN))
-                                && base.getSquaredDistance(center) <= square(crystal.searchRadius.getValue())
-                                && world.getOtherEntities(null, new Box(base.up()).stretch(0, 1, 0),
-                                        e -> e.isAlive() && !e.isSpectator()).isEmpty()
-                                && (foundation || world.getOtherEntities(null, new Box(base),
-                                        e -> e.isAlive() && !e.isSpectator()).isEmpty())) {
-                            Set<BlockPos> removed = new HashSet<>();
-                            if (!foundation && !state.isReplaceable()) removed.add(base);
-                            if (!world.getBlockState(base.up()).isAir()) removed.add(base.up());
-                            addBlastObstruction(base, false, removed);
-                            if (!removed.isEmpty() && removed.size() <= 4)
-                                goals.add(new ClearanceGoal(crystal, base, false, false, Set.copyOf(removed)));
-                        }
-                    }
-                    if (enabled(anchor) && anchor.clearBlocks.getValue()
-                            && available(Items.RESPAWN_ANCHOR) && available(Items.GLOWSTONE)
-                            && !world.getBlockState(base).isOf(Blocks.RESPAWN_ANCHOR)
-                            && world.getOtherEntities(null, new Box(base),
+                    BlockState state = world.getBlockState(base);
+                    boolean foundation = state.isOf(Blocks.OBSIDIAN) || state.isOf(Blocks.BEDROCK);
+                    if ((foundation || allowObsidian && CrystalRules.baseHeight(base.getY(), center.getY()))
+                            && base.getSquaredDistance(center) <= square(crystal.searchRadius.getValue())
+                            && world.getOtherEntities(null, new Box(base.up()).stretch(0, 1, 0),
                                     e -> e.isAlive() && !e.isSpectator()).isEmpty()
-                            && !world.getEnvironmentAttributes().getAttributeValue(
-                                    EnvironmentAttributes.RESPAWN_ANCHOR_WORKS_GAMEPLAY, Vec3d.ofCenter(base))) {
+                            && (foundation || world.getOtherEntities(null, new Box(base),
+                                    e -> e.isAlive() && !e.isSpectator()).isEmpty())) {
                         Set<BlockPos> removed = new HashSet<>();
-                        if (!world.getBlockState(base).isReplaceable()) removed.add(base);
-                        addBlastObstruction(base, true, removed);
-                        if (!removed.isEmpty())
-                            goals.add(new ClearanceGoal(anchor, base, true,
-                                    base.equals(center.down()), Set.copyOf(removed)));
+                        if (!foundation && !state.isReplaceable()) removed.add(base);
+                        if (!world.getBlockState(base.up()).isAir()) removed.add(base.up());
+                        addBlastObstruction(base, removed);
+                        if (!removed.isEmpty() && removed.size() <= 4)
+                            goals.add(new ClearanceGoal(crystal, base, Set.copyOf(removed)));
                     }
                 }
         goals.sort(Comparator.comparingDouble(g -> victim.squaredDistanceTo(Vec3d.ofCenter(g.base))
@@ -837,7 +869,7 @@ public final class ExplosiveCoordinator {
             if (hit == null) continue;
             if (++evaluated > 24) break;
             if (!clearanceSafe(goal)) continue;
-            double score = clearedDamage(goal, victim, false) - 1.5 * clearedDamage(goal, mc.player, !(goal.anchor && sheltered(goal.base)))
+            double score = clearedDamage(goal, victim, false) - 1.5 * clearedDamage(goal, mc.player, true)
                     - goal.removed.size() * .5;
             if (score > bestScore) { best = goal; bestHit = hit; bestScore = score; }
         }
@@ -847,18 +879,6 @@ public final class ExplosiveCoordinator {
         clearanceAction = new Action(Step.BLOCK_CLEAR, best.module, bestHit.getBlockPos(), bestHit,
                 null, bestHit.getPos(), 0, 0, bestScore, 0);
         return clearanceAction;
-    }
-
-    /** True when the base block still sits directly below the victim's feet. */
-    private boolean underVictim(BlockPos base) {
-        if (victim == null || !victim.isOnGround()) return false;
-        BlockPos feet = victim.getBlockPos();
-        // Slabs, carpets and water mean the feet block is not empty; an anchor in the block
-        // below would be covered and could not reach the victim.
-        return base.getX() == feet.getX()
-                && base.getZ() == feet.getZ()
-                && base.getY() == feet.getY() - 1
-                && world.getBlockState(feet).isAir();
     }
 
     /**
@@ -881,87 +901,8 @@ public final class ExplosiveCoordinator {
         return walls >= 2;
     }
 
-    /**
-     * On flat ground the block below the victim is the only reliable anchor spot: the victim's
-     * own block cannot be used and there is no side support at their feet. This goal used to be
-     * reachable only when no other action existed at all, so crystal setup always starved it.
-     */
-    private Action planUnderTarget(AnchorAura anchor, Action currentBest) {
-        if (anchor == null
-                || !enabled(anchor)
-                || victim == null
-                || pending != null
-                || !victim.isOnGround()
-                || !anchor.clearBlocks.getValue()
-                || !available(Items.RESPAWN_ANCHOR)
-                || !available(Items.GLOWSTONE)
-                || currentBest != null
-                        && (currentBest.explosive()
-                                || currentBest.step == Step.ANCHOR_CHARGE
-                                // Do not abandon the crystal we just prepared for a new
-                                // under-target anchor; the obsidian is already in place and the
-                                // victim only has to stay there for one more action.
-                                || currentBest.step == Step.CRYSTAL_PLACE
-                                        && currentBest.block.equals(crystalFocus)))
-            return null;
-        BlockPos base = victim.getBlockPos().down();
-        BlockState state = world.getBlockState(base);
-        float hardness = state.getHardness(world, base);
-        if (state.isOf(Blocks.RESPAWN_ANCHOR)
-                || state.isReplaceable()
-                || hardness < 0
-                || hardness > 4f
-                || !world.isInBuildLimit(base)
-                || !world.getWorldBorder().contains(base)
-                || mc.player.getEyePos().squaredDistanceTo(Vec3d.ofCenter(base))
-                        > square(anchor.range.getValue() + 1)
-                || !world.getOtherEntities(null, new Box(base),
-                        e -> e.isAlive() && !e.isSpectator()).isEmpty()
-                || world.getEnvironmentAttributes().getAttributeValue(
-                        EnvironmentAttributes.RESPAWN_ANCHOR_WORKS_GAMEPLAY, Vec3d.ofCenter(base)))
-            return null;
-        Set<BlockPos> removed = new HashSet<>();
-        removed.add(base);
-        ClearanceGoal goal = new ClearanceGoal(anchor, base, true, true, Set.copyOf(removed));
-        if (!clearanceValid(goal) || !clearanceSafe(goal)) return null;
-        BlockHitResult hit = null;
-        for (BlockPos block : goal.removed) {
-            if (miningBackoff.containsKey(block)) continue;
-            // Mining uses an actually visible face even when hidden placements are enabled.
-            BlockHitResult candidate =
-                    placement.interactionHit(block, anchor.range.getValue(), false);
-            if (candidate != null
-                    && (hit == null
-                            || mc.player.getEyePos().squaredDistanceTo(candidate.getPos())
-                                    < mc.player.getEyePos().squaredDistanceTo(hit.getPos())))
-                hit = candidate;
-        }
-        if (hit == null) return null;
-        double score =
-                clearedDamage(goal, victim, false)
-                        - 1.5 * clearedDamage(goal, mc.player, !(goal.anchor && sheltered(goal.base)))
-                        - goal.removed.size() * .5;
-        if (score <= 0) return null;
-        clearanceGoal = goal;
-        clearanceVictim = victim;
-        clearanceAction =
-                new Action(
-                        Step.BLOCK_CLEAR,
-                        anchor,
-                        hit.getBlockPos(),
-                        hit,
-                        null,
-                        hit.getPos(),
-                        0,
-                        0,
-                        score,
-                        0);
-        return clearanceAction;
-    }
-
-    private void addBlastObstruction(BlockPos base, boolean anchor, Set<BlockPos> removed) {
-        Vec3d source = anchor ? Vec3d.ofCenter(base)
-                : new Vec3d(base.getX() + .5, base.getY() + 1, base.getZ() + .5);
+    private void addBlastObstruction(BlockPos base, Set<BlockPos> removed) {
+        Vec3d source = Vec3d.ofBottomCenter(base.up());
         BlockHitResult hit = world.raycast(new RaycastContext(source, victim.getBoundingBox().getCenter(),
                 RaycastContext.ShapeType.COLLIDER, RaycastContext.FluidHandling.NONE, mc.player));
         if (hit.getType() == HitResult.Type.BLOCK && !hit.getBlockPos().equals(base))
@@ -971,24 +912,18 @@ public final class ExplosiveCoordinator {
     private boolean clearanceValid(ClearanceGoal goal) {
         if (victim == null || !valid(victim, goal.module.targetRange.getValue())
                 || !world.isInBuildLimit(goal.base) || !world.getWorldBorder().contains(goal.base)
-                || (goal.anchor ? !available(Items.RESPAWN_ANCHOR) || !available(Items.GLOWSTONE)
-                        : !available(Items.END_CRYSTAL))
-                || goal.base.getSquaredDistance(victim.getBlockPos()) > 16
-                || goal.anchor && world.getEnvironmentAttributes().getAttributeValue(
-                        EnvironmentAttributes.RESPAWN_ANCHOR_WORKS_GAMEPLAY, Vec3d.ofCenter(goal.base))) return false;
-        // Stop digging the moment the victim steps off the hole instead of wasting the whole
-        // mining interval and placing the anchor behind them.
-        if (goal.underTarget && !underVictim(goal.base)) return false;
+                || !available(Items.END_CRYSTAL)
+                || goal.base.getSquaredDistance(victim.getBlockPos()) > 16) return false;
         for (BlockPos block : goal.removed)
             if (!world.getBlockState(block).isAir()
                     && (block.getSquaredDistance(victim.getBlockPos()) > 16 || !mining.mineable(block))) return false;
         // A real adjacent support must survive the clearance.
         boolean support = false;
-        boolean foundation = !goal.anchor && (world.getBlockState(goal.base).isOf(Blocks.OBSIDIAN)
-                || world.getBlockState(goal.base).isOf(Blocks.BEDROCK));
+        boolean foundation = world.getBlockState(goal.base).isOf(Blocks.OBSIDIAN)
+                || world.getBlockState(goal.base).isOf(Blocks.BEDROCK);
         if (!foundation) {
-            if (!goal.anchor && (!((CrystalAura)goal.module).placeObsidian.getValue()
-                    || !available(Items.OBSIDIAN))) return false;
+            if (!CrystalRules.baseHeight(goal.base.getY(), victim.getBlockY())
+                    || !goal.module.placeObsidian.getValue() || !available(Items.OBSIDIAN)) return false;
             if (!world.getOtherEntities(null, new Box(goal.base),
                     e -> e.isAlive() && !e.isSpectator()).isEmpty()) return false;
             for (Direction side : Direction.values()) {
@@ -998,31 +933,25 @@ public final class ExplosiveCoordinator {
             }
             if (!support) return false;
         }
-        if (!goal.anchor) {
-            if (!world.getOtherEntities(null, new Box(goal.base.up()).stretch(0, 1, 0),
-                    e -> e.isAlive() && !e.isSpectator()).isEmpty()) return false;
-            Vec3d eye = mc.player.getEyePos();
-            Vec3d source = new Vec3d(goal.base.getX()+.5, goal.base.getY()+1, goal.base.getZ()+.5);
-            Box box = new Box(source.x-1, source.y, source.z-1, source.x+1, source.y+2, source.z+1);
-            if (eye.squaredDistanceTo(closest(box, eye)) > square(Math.min(
-                    ((CrystalAura)goal.module).attackRange.getValue(), mc.player.getEntityInteractionRange()))) return false;
-        }
+        if (!world.getOtherEntities(null, new Box(goal.base.up()).stretch(0, 1, 0),
+                e -> e.isAlive() && !e.isSpectator()).isEmpty()) return false;
+        Vec3d eye = mc.player.getEyePos();
+        Vec3d source = new Vec3d(goal.base.getX()+.5, goal.base.getY()+1, goal.base.getZ()+.5);
+        Box box = new Box(source.x-1, source.y, source.z-1, source.x+1, source.y+2, source.z+1);
+        if (eye.squaredDistanceTo(closest(box, eye)) > square(Math.min(
+                goal.module.attackRange.getValue(), mc.player.getEntityInteractionRange()))) return false;
         return true;
     }
 
     private double clearedDamage(ClearanceGoal goal, PlayerEntity player, boolean conservative) {
-        Vec3d source = goal.anchor ? Vec3d.ofCenter(goal.base)
-                : new Vec3d(goal.base.getX()+.5, goal.base.getY()+1, goal.base.getZ()+.5);
-        BlockPos ghost = goal.anchor ? null : goal.base;
-        // An excavated base is refilled with obsidian before the crystal explosion.
         Set<BlockPos> removed = new HashSet<>(goal.removed);
-        if (ghost != null) removed.remove(ghost);
-        return CrystalDamage.sampleCleared(source, player, ghost, goal.anchor ? goal.base : null,
-                goal.anchor, conservative, Vec3d.ZERO, removed);
+        removed.remove(goal.base);
+        return CrystalDamage.sampleCleared(Vec3d.ofBottomCenter(goal.base.up()), player, goal.base, null,
+                false, conservative, Vec3d.ZERO, removed);
     }
 
     private boolean clearanceSafe(ClearanceGoal goal) {
-        double enemy = clearedDamage(goal, victim, false), own = clearedDamage(goal, mc.player, !(goal.anchor && sheltered(goal.base)));
+        double enemy = clearedDamage(goal, victim, false), own = clearedDamage(goal, mc.player, true);
         if (!budget.safe(enemy, own, hp(victim), hp(mc.player), goal.module.minimum.getValue(),
                 goal.module.maximum.getValue(), goal.module.reserve.getValue(), "clear:" + goal.base)
                 || enemy - 1.5 * own <= 0 && enemy < hp(victim)) return false;
@@ -1036,8 +965,29 @@ public final class ExplosiveCoordinator {
         return true;
     }
 
-    private void crystals(CrystalAura module, List<Action> result, boolean preferred) {
-        if (crystalAttackSlot() < 0) return;
+    private boolean waitingForRetry(Action action) {
+        Attempt retry = retries.get(action.retryKey());
+        return retry != null && mc.player.age < retry.blockedUntil;
+    }
+
+    private boolean crystalOpening() {
+        return CrystalRules.preferCrystal(victim.isOnGround(), victim.getY() - mc.player.getY());
+    }
+
+    private boolean urgentBreak(Action action) {
+        if (action.step != Step.CRYSTAL_BREAK) return false;
+        Vec3d delta = victim.getEntityPos().subtract(action.pointForBlast());
+        Vec3d v = motion.velocity(victim.getUuid());
+        return CrystalRules.movingAway(delta.x, delta.z, v.x, v.y, v.z);
+    }
+
+    private boolean crystalFollowUp(Action action) {
+        return action.step == crystalNext && action.block.equals(crystalFocus)
+                && victim.getUuid().equals(crystalVictim);
+    }
+
+    private void crystalBreaks(CrystalAura module, List<Action> result, boolean preferred) {
+        crystalReason = "Ожидание повторной попытки";
         List<EndCrystalEntity> entities =
                 world.getEntitiesByClass(
                         EndCrystalEntity.class,
@@ -1079,23 +1029,32 @@ public final class ExplosiveCoordinator {
                                         + (c.getId() == urgentId ? .25 : 0),
                                 0));
         }
-        if (result.stream().anyMatch(action -> action.module==module && action.step==Step.CRYSTAL_BREAK)) return;
-        if (!available(Items.END_CRYSTAL)) return;
+    }
+
+    private void crystalPlacements(CrystalAura module, List<Action> result, boolean preferred) {
+        if (result.stream().anyMatch(this::crystalFollowUp)) return;
+        boolean finishBase = crystalFocus != null && crystalNext == Step.CRYSTAL_PLACE;
+        boolean onlyFocus = !result.isEmpty();
+        if (onlyFocus && !finishBase) return;
         List<BlockPos> bases = new ArrayList<>();
         Vec3d targetPoint = victim.getEntityPos().add(forecast(victim,horizon(module,1),null));
-        BlockPos center = BlockPos.ofFloored(targetPoint);
+        BlockPos center = victim.getBlockPos();
         int radius = module.searchRadius.getInt();
-        for (int x = -radius; x <= radius; x++)
-            for (int y = -radius; y <= radius; y++)
-                for (int z = -radius; z <= radius; z++) {
-                    BlockPos b = center.add(x, y, z);
+        boolean canPlaceObsidian = module.placeObsidian.getValue() && available(Items.OBSIDIAN);
+        if (rejectedScore == Double.NEGATIVE_INFINITY)
+            crystalReason = canPlaceObsidian ? "Нет доступного основания или кристалла"
+                    : module.placeObsidian.getValue() ? "Нет обсидиана и готового основания"
+                    : "Нет основания · установка обсидиана выключена";
+        int scan = onlyFocus ? 0 : radius;
+        for (int x = -scan; x <= scan; x++)
+            for (int y = -scan; y <= scan; y++)
+                for (int z = -scan; z <= scan; z++) {
+                    BlockPos b = onlyFocus ? crystalFocus : center.add(x, y, z);
                     if (b.getSquaredDistance(center) > radius * radius) continue;
                     BlockState state = world.getBlockState(b);
                     boolean foundation = state.isOf(Blocks.OBSIDIAN) || state.isOf(Blocks.BEDROCK);
-                    if ((!foundation
-                                    && (!module.placeObsidian.getValue()
-                                            || !available(Items.OBSIDIAN)
-                                            || !placeable(b)))
+                    if (!foundation && (onlyFocus || !CrystalRules.baseHeight(b.getY(), center.getY()))) continue;
+                    if ((!foundation && (!canPlaceObsidian || !placeable(b)))
                             || !world.getBlockState(b.up()).isAir()) continue;
                     if (!world.getOtherEntities(
                                     null,
@@ -1108,7 +1067,8 @@ public final class ExplosiveCoordinator {
                 }
         bases.sort(
                 Comparator.<BlockPos>comparingInt(b -> b.equals(crystalFocus) ? 0 : 1)
-                        .thenComparingDouble(b -> targetPoint.squaredDistanceTo(Vec3d.ofCenter(b))));
+                        .thenComparingDouble(b -> targetPoint.squaredDistanceTo(Vec3d.ofBottomCenter(b.up()))
+                                + .25 * mc.player.getEyePos().squaredDistanceTo(Vec3d.ofCenter(b))));
         int existing = 0, prepared = 0;
         for (BlockPos b : bases) {
             BlockState state = world.getBlockState(b);
@@ -1116,8 +1076,9 @@ public final class ExplosiveCoordinator {
             if (foundation ? existing >= 24 : prepared >= 24) continue;
             BlockHitResult hit = foundation ? face(b, module) : support(b, module);
             if (hit == null) continue;
-            if (foundation) existing++;
-            else prepared++;
+            hit = stableCrystalHit(hit, module);
+            BlockHitResult crystalHit = foundation ? hit : futureHit(b, module);
+            if (crystalHit == null) continue;
             BlockPos ghost = foundation ? null : b;
             Vec3d source = new Vec3d(b.getX() + .5, b.getY() + 1, b.getZ() + .5);
             Box futureCrystal =
@@ -1144,8 +1105,14 @@ public final class ExplosiveCoordinator {
                     == null) continue;
             int preparation = foundation ? 1 : 2;
             if (safe(module, source, false, "future:" + b, ghost, preparation)) {
+                if (foundation) existing++;
+                else prepared++;
                 double enemy = benefit(module, source, false, null, ghost, preparation),
                         own = risk(module, source, false, null, ghost, preparation);
+                // Prefer shorter reaches and smaller changes of aim for comparable damage.
+                double priority = ExplosionRules.score(enemy, own, preparation, preferred);
+                if (!foundation) priority = CrystalRules.obsidianScore(priority,
+                        mc.player.getEyePos().distanceTo(hit.getPos()), hit.getPos().distanceTo(crystalHit.getPos()));
                 result.add(
                         new Action(
                                 foundation ? Step.CRYSTAL_PLACE : Step.OBSIDIAN_PLACE,
@@ -1156,115 +1123,64 @@ public final class ExplosiveCoordinator {
                                 hit.getPos(),
                                 enemy,
                                 own,
-                                ExplosionRules.score(enemy, own, foundation ? 1 : 2, preferred),
+                                priority,
                                 0));
             }
         }
     }
 
+    private boolean nearTarget(BlockPos pos) {
+        return victim != null && ExplosiveCycle.nearAnchor(pos.getX() + .5 - victim.getX(),
+                pos.getY() - victim.getBlockY(), pos.getZ() + .5 - victim.getZ());
+    }
+
     private void anchors(AnchorAura module, List<Action> result, boolean preferred) {
-        Vec3d targetPoint = victim.getEntityPos().add(forecast(victim,horizon(module,1),null));
-        Set<BlockPos> centers = new LinkedHashSet<>(List.of(victim.getBlockPos(),BlockPos.ofFloored(targetPoint)));
-        if(anchorFocus!=null)centers.add(anchorFocus);
-        Set<BlockPos> unique = new LinkedHashSet<>();
-        for (BlockPos center : centers)
-        for (int x = -2; x <= 2; x++)
-            for (int z = -2; z <= 2; z++)
-                for (int y = -1; y <= 2; y++) {
-                    BlockPos p = center.add(x, y, z);
-                    if (!world.isInBuildLimit(p)
-                            || !world.getWorldBorder().contains(p)
-                            || world.getEnvironmentAttributes()
-                                    .getAttributeValue(
-                                            EnvironmentAttributes.RESPAWN_ANCHOR_WORKS_GAMEPLAY,
-                                            Vec3d.ofCenter(p))) continue;
-                    BlockState actual = world.getBlockState(p);
-                    if (!actual.isOf(Blocks.RESPAWN_ANCHOR) && !actual.isReplaceable()) continue;
-                    if (mc.player.getEyePos().squaredDistanceTo(Vec3d.ofCenter(p))
-                            > square(module.range.getValue() + 1)) continue;
-                    unique.add(p);
-                }
-        List<BlockPos> positions = new ArrayList<>(unique);
-        positions.sort(
-                Comparator.<BlockPos>comparingInt(
-                                p ->
-                                        p.equals(anchorFocus)
-                                                ? 0
-                                                : world.getBlockState(p).isOf(Blocks.RESPAWN_ANCHOR)
-                                                        ? 1
-                                                        : 2)
-                        .thenComparingDouble(p -> targetPoint.squaredDistanceTo(Vec3d.ofCenter(p))));
-        int evaluated = 0;
-        for (BlockPos pos : positions) {
-            if (evaluated >= 24) break;
-            BlockState observed = world.getBlockState(pos);
-            boolean exists = observed.isOf(Blocks.RESPAWN_ANCHOR);
-            int charges = exists ? observed.get(RespawnAnchorBlock.CHARGES) : 0;
-            int required =
-                    ExplosionRules.effectiveCharges(
-                            module.charges.getInt(),
-                            offhandGlowstoneCount());
-            Step step;
-            BlockHitResult hit;
-            int remaining;
-            if (!exists) {
-                if (!available(Items.RESPAWN_ANCHOR)
-                        || !available(Items.GLOWSTONE)
-                        || !placeable(pos)) continue;
-                hit = support(pos, module);
-                step = Step.ANCHOR_PLACE;
-                remaining = required + 1;
-            } else if (charges < required) {
-                if (!available(Items.GLOWSTONE)) continue;
-                hit = face(pos, module);
-                step = Step.ANCHOR_CHARGE;
-                remaining = required - charges;
-            } else {
-                if (neutralSlot() < 0 && mc.player.getOffHandStack().isOf(Items.GLOWSTONE))
-                    continue;
-                hit = face(pos, module);
-                step = Step.ANCHOR_BREAK;
-                remaining = 0;
-            }
-            if (hit == null) continue;
-            evaluated++;
-            Vec3d source = Vec3d.ofCenter(pos);
-            // A sheltered anchor keeps its real surrounding cover for the self-damage estimate.
-            boolean conservativeSelf = !sheltered(pos);
-            if (safe(module, source, true, anchorKey(pos, !exists), null, remaining, conservativeSelf))
-                result.add(
-                        new Action(
-                                step,
-                                module,
-                                pos,
-                                hit,
-                                null,
-                                hit.getPos(),
-                                benefit(module, source, true, pos, null, remaining),
-                                risk(module, source, true, pos, null, remaining, conservativeSelf),
-                                score(module, source, true, 0, preferred, conservativeSelf),
-                                charges + 1));
+        Action best = null;
+        BlockPos feet = victim.getBlockPos();
+        for (BlockPos cursor : BlockPos.iterate(feet.add(-2, -1, -2), feet.add(2, 1, 2))) {
+            Action candidate = anchorAction(module, cursor.toImmutable(), preferred);
+            if (candidate == null) continue;
+            if (best == null || ExplosiveCycle.rank(candidate.step) > ExplosiveCycle.rank(best.step)
+                    || candidate.step == best.step && candidate.priority > best.priority) best = candidate;
         }
+        if (best != null) result.add(best);
+    }
+
+    private Action anchorAction(AnchorAura module, BlockPos pos, boolean preferred) {
+        if (!nearTarget(pos) || !world.isInBuildLimit(pos)
+                || !world.getWorldBorder().contains(pos)) return null;
+        BlockState block = world.getBlockState(pos);
+        boolean exists = block.isOf(Blocks.RESPAWN_ANCHOR);
+        int charges = exists ? block.get(RespawnAnchorBlock.CHARGES) : 0;
+        Step step = ExplosiveCycle.anchorStep(exists, charges);
+        if (!exists && (!block.isReplaceable() || !available(Items.RESPAWN_ANCHOR))) return null;
+        if (charges == 0 && !available(Items.GLOWSTONE)) return null;
+        if (charges > 0 && neutralSlot() < 0 && mc.player.getOffHandStack().isOf(Items.GLOWSTONE)) return null;
+        Vec3d source = Vec3d.ofCenter(pos);
+        if (mc.player.getEyePos().squaredDistanceTo(source) > square(module.range.getValue() + 1)
+                || world.getEnvironmentAttributes().getAttributeValue(
+                        EnvironmentAttributes.RESPAWN_ANCHOR_WORKS_GAMEPLAY, source)) return null;
+        if (!exists && (!placeable(pos) || futureHit(pos, module) == null)) return null;
+        BlockHitResult hit = exists ? face(pos, module) : support(pos, module);
+        if (hit == null) return null;
+        int remaining = exists ? (charges > 0 ? 0 : 1) : 2;
+        boolean conservative = !sheltered(pos);
+        if (!safe(module, source, true, anchorKey(pos, !exists), null, remaining, conservative)) return null;
+        double enemy = benefit(module, source, true, pos, null, remaining);
+        double own = risk(module, source, true, pos, null, remaining, conservative);
+        double priority = ExplosionRules.score(enemy, own, remaining, preferred)
+                - source.squaredDistanceTo(victim.getEntityPos()) * .25;
+        Action candidate = new Action(step, module, pos, hit, null, hit.getPos(), enemy, own,
+                priority, charges + 1);
+        return waitingForRetry(candidate) ? null : candidate;
     }
 
     private int preparation(Action action) {
         return switch (action.step) {
             case BLOCK_CLEAR -> 3;
             case CRYSTAL_BREAK, ANCHOR_BREAK -> 0;
-            case OBSIDIAN_PLACE -> 2;
-            case CRYSTAL_PLACE -> 1;
-            case ANCHOR_PLACE ->
-                    ExplosionRules.effectiveCharges(
-                                    ((AnchorAura) action.module).charges.getInt(),
-                                    offhandGlowstoneCount())
-                            + 1;
-            case ANCHOR_CHARGE ->
-                    Math.max(
-                            1,
-                            ExplosionRules.effectiveCharges(
-                                            ((AnchorAura) action.module).charges.getInt(),
-                                            offhandGlowstoneCount())
-                                    - (action.expectedCharge - 1));
+            case OBSIDIAN_PLACE, ANCHOR_PLACE -> 2;
+            case CRYSTAL_PLACE, ANCHOR_CHARGE -> 1;
         };
     }
 
@@ -1433,7 +1349,7 @@ public final class ExplosiveCoordinator {
         BlockPos ignored = anchor ? BlockPos.ofFloored(source) : null;
         double enemy = benefit(module, source, anchor, ignored, ghost, steps),
                 own = risk(module, source, anchor, ignored, ghost, steps, conservativeSelf);
-        if (!budget.safe(
+        ExplosionRules.Decision decision = budget.check(
                 enemy,
                 own,
                 hp(victim),
@@ -1441,7 +1357,21 @@ public final class ExplosiveCoordinator {
                 module.minimum.getValue(),
                 module.maximum.getValue(),
                 module.reserve.getValue(),
-                key)) return false;
+                key);
+        if (decision != ExplosionRules.Decision.ALLOW) {
+            if (!anchor) recordRejection(enemy, own, switch (decision) {
+                case TOO_LITTLE_DAMAGE -> "Мало урона цели";
+                case SELF_DAMAGE -> "Превышен урон себе";
+                case SURVIVAL -> "Не хватит здоровья";
+                case RESERVE -> "Нарушен запас здоровья";
+                default -> "Не удалось оценить урон";
+            });
+            return false;
+        }
+        if (!anchor && enemy < hp(victim) && enemy <= 1.5 * own) {
+            recordRejection(enemy, own, "Невыгодный обмен уроном");
+            return false;
+        }
         if (module.friends.getValue())
             for (PlayerEntity friend : world.getPlayers())
                 if (FriendStore.isFriend(friend.getGameProfile().name())) {
@@ -1457,9 +1387,19 @@ public final class ExplosiveCoordinator {
                                             false,
                                             forecast(friend, horizon(module, steps), ghost)));
                     if (hurt > module.maximum.getValue()
-                            || hp(friend) - hurt - .5 < module.reserve.getValue()) return false;
+                            || hp(friend) - hurt - .5 < module.reserve.getValue()) {
+                        if (!anchor) recordRejection(enemy, own, "Рядом друг");
+                        return false;
+                    }
                 }
-        return enemy >= hp(victim) || enemy - 1.5 * own > 0;
+        return true;
+    }
+
+    private void recordRejection(double enemy, double own, String reason) {
+        double score = enemy - 1.5 * own;
+        if (score <= rejectedScore) return;
+        rejectedScore = score;
+        crystalReason = reason;
     }
 
     private boolean aimed(Action a) {
@@ -1502,7 +1442,8 @@ public final class ExplosiveCoordinator {
         if (mc.player.getEyePos().squaredDistanceTo(a.hit.getPos())
                 > square(a.module.range.getValue())) return false;
         if (a.step == Step.OBSIDIAN_PLACE) {
-            return ((CrystalAura) a.module).placeObsidian.getValue()
+            return CrystalRules.baseHeight(a.block.getY(), victim.getBlockY())
+                    && ((CrystalAura) a.module).placeObsidian.getValue()
                     && placeable(a.block)
                     && a.hit.getBlockPos().offset(a.hit.getSide()).equals(a.block)
                     && world.getBlockState(a.block.up()).isAir()
@@ -1518,6 +1459,7 @@ public final class ExplosiveCoordinator {
                                     null, new Box(a.block.up()).stretch(0, 1, 0), Entity::isAlive)
                             .isEmpty();
         }
+        if (!valid(victim, a.module.targetRange.getValue()) || !nearTarget(a.block)) return false;
         if (world.getEnvironmentAttributes()
                 .getAttributeValue(
                         EnvironmentAttributes.RESPAWN_ANCHOR_WORKS_GAMEPLAY,
@@ -1526,29 +1468,16 @@ public final class ExplosiveCoordinator {
         if (a.step == Step.ANCHOR_PLACE)
             return !s.isOf(Blocks.RESPAWN_ANCHOR) && placeable(a.block);
         if (!s.isOf(Blocks.RESPAWN_ANCHOR)) return false;
-        int amount = s.get(RespawnAnchorBlock.CHARGES),
-                required =
-                        ExplosionRules.effectiveCharges(
-                                ((AnchorAura) a.module).charges.getInt(),
-                                offhandGlowstoneCount());
-        return a.step == Step.ANCHOR_CHARGE ? amount < required : amount >= required;
+        return a.step == ExplosiveCycle.anchorStep(true, s.get(RespawnAnchorBlock.CHARGES));
     }
 
     private boolean send(Action a) {
-        return send(a, false);
-    }
-
-    private boolean send(Action a, boolean expectClear) {
         transmitted = null; createdAnchor = false; detonationKey = null; detonationRisk = 0;
-        predictedAir = optimisticMissed = false;
-        optimisticAirTick = -1;
         obsidianSeen = false;
         List<ExplosivePackets.Command> commands = new ArrayList<>();
         int[] spent = new int[10];
         Object key = a.explosionKey();
-        // The optimistic post-mining placement is intentionally sent while this client still
-        // sees the old solid block; server-side reach/placement is authoritative for it.
-        boolean hidden = a.module.walls.getValue() || expectClear;
+        boolean hidden = a.module.walls.getValue();
         ExplosivePackets.Command command;
         switch (a.step) {
             case ANCHOR_PLACE -> {
@@ -1582,14 +1511,15 @@ public final class ExplosiveCoordinator {
             default -> { return false; }
         }
         if (command == null) return false;
-        if (expectClear) command = command.clearing();
         commands.add(command);
-        if (!packets.execute(commands)) return false;
+        int before = mc.player.getInventory().getSelectedSlot();
+        if (!packets.execute(commands, a.step != Step.ANCHOR_BREAK)) return false;
+        if (a.module instanceof CrystalAura)
+            crystalHotbar.used(before, command.slot(), mc.player.age);
         if (createdAnchor) {
             confirmedAnchors.putIfAbsent(a.block,world.getBlockState(a.block));
             anchorGenerations.merge(a.block.toImmutable(),1,Integer::sum);
         }
-        replacedCrystalId = a.crystal != null && transmitted != null ? a.crystal.getId() : -1;
         Action finalAction = transmitted == null ? a : transmitted;
         if (a.explosive() || finalAction.explosive()) {
             detonationKey = key;
@@ -1600,10 +1530,6 @@ public final class ExplosiveCoordinator {
         return true;
     }
 
-    private int offhandGlowstoneCount() {
-        return mc.player.getOffHandStack().isOf(Items.GLOWSTONE) ? mc.player.getOffHandStack().getCount() : 0;
-    }
-
     private ExplosivePackets.Command use(Item item, BlockHitResult hit, BlockPos creates, boolean hidden,int[] spent) {
         int original=mc.player.getInventory().getSelectedSlot();
         int[] counts=new int[10];
@@ -1611,10 +1537,29 @@ public final class ExplosiveCoordinator {
             ItemStack stack=mc.player.getInventory().getStack(i);
             counts[i]=stack.isOf(item)?packets.availableCount(i,stack):0;
         }
-        counts[9]=mc.player.getOffHandStack().isOf(item)?packets.availableCount(9,mc.player.getOffHandStack()):0;
         int selected=ExplosiveSequence.takeSlot(original,counts,spent);
-        return selected<0?null:new ExplosivePackets.Command(selected==9?Hand.OFF_HAND:Hand.MAIN_HAND,
-                selected==9?original:selected,hit,creates,null,hidden);
+        return selected < 0 ? null : new ExplosivePackets.Command(
+                Hand.MAIN_HAND, selected, hit, creates, null, hidden);
+    }
+
+    // Aiming at the nearest corner can lose the face as soon as the player moves.
+    // Keep the original sample for partial blocks, obstructions and maximum reach.
+    private BlockHitResult stableCrystalHit(BlockHitResult hit, CrystalAura module) {
+        BlockPos block = hit.getBlockPos();
+        Direction side = hit.getSide();
+        Vec3d eye = mc.player.getEyePos();
+        Vec3d center = Vec3d.ofCenter(block).offset(side, .5);
+        double limit = square(Math.min(module.range.getValue(), mc.player.getBlockInteractionRange()));
+        if (eye.squaredDistanceTo(center) > limit
+                || greed.client.util.player.placement.InteractionGate.serverEye().squaredDistanceTo(center) > limit)
+            return hit;
+        var actual = world.raycast(new RaycastContext(eye,
+                center.add(center.subtract(eye).normalize().multiply(.001)),
+                RaycastContext.ShapeType.OUTLINE, RaycastContext.FluidHandling.NONE, mc.player));
+        return actual.getType() == HitResult.Type.BLOCK && actual.getBlockPos().equals(block)
+                && actual.getSide() == side && !actual.isInsideBlock()
+                && actual.getPos().squaredDistanceTo(center) < 1e-6
+                ? new BlockHitResult(center, side, block, false) : hit;
     }
 
     private BlockHitResult futureHit(BlockPos block,ExplosiveModule module) {
@@ -1641,7 +1586,7 @@ public final class ExplosiveCoordinator {
     }
 
     private boolean available(Item item) {
-        return mc.player.getOffHandStack().isOf(item) || find(s -> s.isOf(item)) >= 0;
+        return find(s -> s.isOf(item)) >= 0;
     }
 
     private int neutralSlot() {
@@ -1651,19 +1596,16 @@ public final class ExplosiveCoordinator {
     }
 
     private int crystalAttackSlot() {
-        int selected = mc.player.getInventory().getSelectedSlot();
-        if (!mc.player.hasStatusEffect(StatusEffects.WEAKNESS)
-                || attackDamage(mc.player.getMainHandStack()) > 0) return selected;
-        int best = -1;
-        double damage = 0;
-        for (int i = 0; i < 9; i++) {
-            double value = attackDamage(mc.player.getInventory().getStack(i));
-            if (value > damage) {
-                damage = value;
-                best = i;
-            }
+        var inventory = mc.player.getInventory();
+        int selected = inventory.getSelectedSlot();
+        for (int offset = 0; offset < 9; offset++) {
+            int slot = (selected + offset) % 9;
+            ItemStack stack = inventory.getStack(slot);
+            if (!stack.isOf(Items.END_CRYSTAL) || packets.availableCount(slot, stack) <= 0) continue;
+            if (mc.player.hasStatusEffect(StatusEffects.WEAKNESS) && attackDamage(stack) <= 0) continue;
+            return slot;
         }
-        return best;
+        return -1;
     }
 
     private Vec3d crystalAim(Box box, CrystalAura module, double reach) {
@@ -1756,9 +1698,6 @@ public final class ExplosiveCoordinator {
     private void abandonPending() {
         pending = null;
         waitingCreatedAnchor = false;
-        predictedAir = optimisticMissed = false;
-        optimisticAirTick = -1;
-        replacedCrystalId = -1;
         observedSpawnId = -1;
         placementGone = anchorSeen = obsidianSeen = false;
         // Real explosion attempts retain their health-budget debit until observation/expiry.
@@ -1769,9 +1708,6 @@ public final class ExplosiveCoordinator {
         retries.remove(pending.retryKey());
         pending = null;
         waitingCreatedAnchor = false;
-        predictedAir = optimisticMissed = false;
-        optimisticAirTick = -1;
-        replacedCrystalId = -1;
         observedSpawnId = -1;
         placementGone = anchorSeen = obsidianSeen = false;
     }
@@ -1784,22 +1720,11 @@ public final class ExplosiveCoordinator {
             if (pending.step == Step.OBSIDIAN_PLACE) {
                 if (state.isOf(Blocks.OBSIDIAN)) {
                     obsidianSeen = true;
-                    predictedAir = false;
-                } else if (predictedAir) {
-                    optimisticMissed = true;
-                    if (optimisticAirTick < 0) optimisticAirTick = mc.player.age;
                 } else if (obsidianSeen) {
                     placementGone = true;
                 }
             } else if (state.isOf(Blocks.RESPAWN_ANCHOR)) {
                 anchorSeen = true;
-                predictedAir = false;
-            } else if (predictedAir) {
-                // The break packet produced air, but the optimistic placement may be right
-                // behind it in the same network batch. Remember when the clearing arrived and
-                // only retry after giving the placement acknowledgement time to be applied.
-                optimisticMissed = true;
-                if (optimisticAirTick < 0) optimisticAirTick = mc.player.age;
             } else if (anchorSeen || waitingCreatedAnchor) {
                 placementGone = true;
             }
@@ -1818,18 +1743,6 @@ public final class ExplosiveCoordinator {
         if (pending == null) return;
         Action action = pending;
         BlockState block = world.getBlockState(action.block);
-        boolean optimisticPlace =
-                action.step == Step.ANCHOR_PLACE || action.step == Step.OBSIDIAN_PLACE;
-        boolean placeSeen = action.step == Step.ANCHOR_PLACE ? anchorSeen : obsidianSeen;
-        if (optimisticPlace
-                && predictedAir && optimisticMissed && !placeSeen
-                && optimisticAirTick >= 0 && mc.player.age - optimisticAirTick >= 2) {
-            // The break acknowledgement arrives before the placement acknowledgement, so the
-            // first air update is not a miss by itself. Only retry after two ticks of silence.
-            abandonPending();
-            state = "Place retry";
-            return;
-        }
         if (placementGone) {
             confirmed();
             return;
@@ -1838,7 +1751,6 @@ public final class ExplosiveCoordinator {
             confirmed();
             return;
         }
-        if (waitingCreatedAnchor && !anchorSeen) return;
         EndCrystalEntity crystal = action.crystal;
         if (action.step == Step.CRYSTAL_PLACE) {
             Vec3d source = action.pointForBlast();
@@ -1849,7 +1761,6 @@ public final class ExplosiveCoordinator {
                                     new Box(source, source).expand(.7),
                                     c ->
                                             c.isAlive()
-                                                    && c.getId() != replacedCrystalId
                                                     && !c.isRemoved()
                                                     && c.getEntityPos().squaredDistanceTo(source)
                                                             < .3)
@@ -1871,7 +1782,17 @@ public final class ExplosiveCoordinator {
                         anchor,
                         anchor ? block.get(RespawnAnchorBlock.CHARGES) : 0);
         if (ExplosiveCycle.confirmed(action.step, action.expectedCharge, observation)) {
-            if (action.step.name().startsWith("ANCHOR")) blockUpdate(action.block, block);
+            if (action.step == Step.OBSIDIAN_PLACE || action.step == Step.CRYSTAL_PLACE) {
+                crystalFocus = action.block;
+                crystalVictim = victim.getUuid();
+                crystalNext = ExplosiveCycle.nextCrystalStep(action.step);
+                crystalFocusUntil = mc.player.age + Math.max(12, timeout() * 2);
+            }
+            if (action.module instanceof AnchorAura) {
+                blockUpdate(action.block, block);
+                anchorFocus = anchor ? action.block : null;
+                anchorFocusUntil = mc.player.age + Math.max(12, timeout() * 2);
+            }
             confirmed();
         }
     }

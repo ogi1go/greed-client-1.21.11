@@ -21,6 +21,23 @@ public final class ExplosiveCycle {
 
     private ExplosiveCycle() {}
 
+    public static boolean nearAnchor(double dx, int dy, double dz) {
+        return dy >= -1 && dy <= 1 && dx * dx + dz * dz <= 4;
+    }
+
+    public static Step anchorStep(boolean exists, int charges) {
+        if (!exists) return Step.ANCHOR_PLACE;
+        return charges > 0 ? Step.ANCHOR_BREAK : Step.ANCHOR_CHARGE;
+    }
+
+    public static Step nextCrystalStep(Step confirmed) {
+        return switch (confirmed) {
+            case OBSIDIAN_PLACE -> Step.CRYSTAL_PLACE;
+            case CRYSTAL_PLACE -> Step.CRYSTAL_BREAK;
+            default -> null;
+        };
+    }
+
     public static boolean confirmed(Step step, int expected, Observation state) {
         return switch (step) {
             case BLOCK_CLEAR -> false; // Mining confirms the actual world change separately.
@@ -37,7 +54,8 @@ public final class ExplosiveCycle {
         return switch (step) {
             // A fully prepared explosion always beats placing or charging another one.
             case CRYSTAL_BREAK, ANCHOR_BREAK -> 4;
-            case ANCHOR_PLACE, ANCHOR_CHARGE -> 3;
+            case ANCHOR_CHARGE -> 3;
+            case ANCHOR_PLACE -> 2;
             case CRYSTAL_PLACE -> 1;
             default -> 0;
         };
